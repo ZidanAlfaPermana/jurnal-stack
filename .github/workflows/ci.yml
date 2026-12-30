@@ -1,0 +1,87 @@
+name: ci
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  compose-smoke:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: jurnal-stack
+
+      - uses: actions/checkout@v4
+        with:
+          repository: ZidanAlfaPermana/complete-expressjs-api
+          ref: master
+          path: api-magang-new
+
+      - uses: actions/checkout@v4
+        with:
+          repository: ZidanAlfaPermana/magang-web
+          ref: master
+          path: magang-web
+
+      - name: Siapkan env dari contoh
+        working-directory: jurnal-stack
+        run: cp .env.example .env
+
+      - name: Bangun dan jalankan seluruh sistem
+        working-directory: jurnal-stack
+        run: docker compose up -d --build
+
+      - name: Periksa health lewat nginx
+        run: |
+          curl --fail --silent --show-error \
+            --retry 30 --retry-delay 2 --retry-connrefused --retry-all-errors \
+            http://localhost:8080/api/v1/health/ready
+
+      - name: Periksa halaman utama dan rute React
+        run: |
+          curl --fail --silent --output /dev/null http://localhost:8080/
+          curl --fail --silent --output /dev/null http://localhost:8080/mentor/jurnal
+
+      - name: Isi akun contoh
+        working-directory: jurnal-stack
+        run: docker compose run --rm migrate node dist/seeds/seed-akun-contoh.js
+
+      - name: Uji alur peserta dan mentor lewat nginx
+        run: |
+          set -euo pipefail
+          BASE=http://localhost:8080
+          EMAIL="ci-$(date +%s)@contoh.id"
+          curl --fail --silent --show-error -X POST "$BASE/api/v1/register" \
+            -H "Content-Type: application/json" \
+            -d "{\"nama\":\"Peserta CI\",\"sekolah\":\"SMK CI\",\"email\":\"$EMAIL\",\"password\":\"Rahasia123\",\"konfirmasiPassword\":\"Rahasia123\"}" > /dev/null
+          TOKEN=$(curl --fail --silent --show-error -X POST "$BASE/api/v1/login" \
+            -H "Content-Type: application/json" \
+            -d "{\"email\":\"$EMAIL\",\"password\":\"Rahasia123\"}" | jq -r '.data.accessToken')
+          test -n "$TOKEN" && test "$TOKEN" != "null"
+          curl --fail --silent --show-error -X POST "$BASE/api/v1/jurnal" \
+            -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+            -d '{"kegiatan":"Uji asap CI untuk seluruh sistem","rencanaBesok":"Lanjut menulis tes"}' > /dev/null
+          curl --fail --silent --show-error "$BASE/api/v1/jurnal/me" \
+            -H "Authorization: Bearer $TOKEN" | jq -e '.data | length == 1'
+          MENTOR=$(curl --fail --silent --show-error -X POST "$BASE/api/v1/login" \
+            -H "Content-Type: application/json" \
+            -d '{"email":"mentor@contoh.id","password":"Rahasia123"}' | jq -r '.data.accessToken')
+          test -n "$MENTOR" && test "$MENTOR" != "null"
+          curl --fail --silent --show-error "$BASE/api/v1/jurnal" \
+            -H "Authorization: Bearer $MENTOR" | jq -e '.data | length >= 4'
+
+      - name: Tampilkan log bila gagal
+        if: failure()
+        working-directory: jurnal-stack
+        run: docker compose logs --no-color --tail=200
+
+      - name: Bersihkan
+        if: always()
+        working-directory: jurnal-stack
+        run: docker compose down -v
